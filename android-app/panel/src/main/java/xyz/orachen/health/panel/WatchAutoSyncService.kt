@@ -101,6 +101,7 @@ internal object WatchAutoSyncNotificationPolicy {
 
 internal object WatchBackgroundSyncPolicy {
     const val ROUTINE_INTERVAL_MS = 10L * 60_000L
+    const val FOREGROUND_REFRESH_MIN_GAP_MS = 2L * 60_000L
     const val MAX_FAILURE_DELAY_MS = 15L * 60_000L
     const val INTERACTIVE_RETRY_GAP_MS = 15_000L
 
@@ -135,7 +136,8 @@ internal object WatchBackgroundSyncPolicy {
     fun shouldRefreshOnForeground(
         lastSuccessfulHealthSyncElapsedMs: Long,
         nowElapsedMs: Long,
-    ): Boolean = healthPullDue(lastSuccessfulHealthSyncElapsedMs, nowElapsedMs)
+    ): Boolean = lastSuccessfulHealthSyncElapsedMs <= 0L ||
+        nowElapsedMs - lastSuccessfulHealthSyncElapsedMs >= FOREGROUND_REFRESH_MIN_GAP_MS
 
     /**
      * Completing one bounded device session can schedule another session immediately.
@@ -405,9 +407,6 @@ class WatchAutoSyncService : Service() {
     private var immediateRetry = false
 
     @Volatile
-    private var pulseResumeOnly = false
-
-    @Volatile
     private var sleepRotationTask: ScheduledFuture<*>? = null
 
     @Volatile
@@ -625,7 +624,6 @@ class WatchAutoSyncService : Service() {
         val app = applicationContext
         val batteryOnlyRefresh = deviceSpaceRefreshOnly
         deviceSpaceRefreshOnly = false
-        val resumePulseOnly = pulseResumeOnly && !batteryOnlyRefresh
         lastRunCompletedHealth = false
         val preferences = WatchFeaturePreferences.read(app)
         val background = preferences.optBoolean("background_sync", false)
@@ -856,7 +854,6 @@ class WatchAutoSyncService : Service() {
                     null
                 },
                 allowNewBinding = false,
-                pulseResumeOnly = resumePulseOnly,
             )
             if (stopped) return false
             if (periodicBatterySampling) {
@@ -868,11 +865,6 @@ class WatchAutoSyncService : Service() {
                 )
             }
             val pendingInteractiveWork = hasPendingInteractiveWork()
-            if (outcome.healthFollowUp) pulseResumeOnly = true
-            else if (resumePulseOnly && pullHealthThisSession && outcome.healthCompleted) {
-                pulseResumeOnly = false
-            }
-            if (outcome.healthFollowUp) immediateRetry = true
             val workSucceeded =
                 !pendingInteractiveWork &&
                 (!handledInteractiveWork || outcome.notificationCompleted) &&

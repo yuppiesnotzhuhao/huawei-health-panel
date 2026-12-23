@@ -115,18 +115,18 @@ class WatchBackgroundSyncPolicyTest {
     }
 
     @Test
-    fun openingTheAppRespectsTheSameHealthCadenceAsBackgroundSync() {
+    fun openingTheAppUsesAForegroundDebounceWithoutChangingBackgroundCadence() {
         assertTrue(WatchBackgroundSyncPolicy.shouldRefreshOnForeground(0L, 1_000_000L))
         assertFalse(
             WatchBackgroundSyncPolicy.shouldRefreshOnForeground(
                 1_000_000L,
-                1_599_999L,
+                1_119_999L,
             ),
         )
         assertTrue(
             WatchBackgroundSyncPolicy.shouldRefreshOnForeground(
                 1_000_000L,
-                1_600_000L,
+                1_120_000L,
             ),
         )
         assertEquals(
