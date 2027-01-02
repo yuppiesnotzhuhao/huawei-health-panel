@@ -343,6 +343,7 @@ ECG_COLS = [
     "device_name", "waveform_gz", "updated_at_ms",
 ]
 
+LEGACY_SLEEP_TIMING = '{"legacy_timing":true}'
 SLEEP_COLS = [
     "start_ms", "end_ms", "date", "start_iso", "end_iso", "session_type",
     "total_sleep_min", "deep_min", "light_min", "rem_min", "awake_min",
@@ -526,6 +527,26 @@ def upsert_batch(con: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, 
             con.executemany(sql, vals)
             counts["sleep_sessions"] = len(vals)
 
+        # Legacy files provide a whole interval, without stage detail. Fill gaps only:
+        # do not replace a staged session or count the same night twice.
+        legacy_sleep = payload.get("watch_legacy_sleep") or []
+        if legacy_sleep:
+            sleep_rows = list(sleep_rows)
+            sql = _build_upsert_sql("sleep_sessions", SLEEP_COLS, ["start_ms"])
+            for row in sorted(legacy_sleep, key=lambda r: (r["start_ms"], -r["end_ms"])):
+                if con.execute(
+                    """SELECT 1 FROM sleep_sessions WHERE start_ms < ? AND end_ms > ? LIMIT 1""",
+                    (row["end_ms"], row["start_ms"]),
+                ).fetchone():
+                    continue
+                con.execute(sql, tuple(row.get(c, now_ms if c == "updated_at_ms" else None) for c in SLEEP_COLS))
+                con.execute(
+                    "INSERT OR IGNORE INTO daily_summary(date, updated_at_ms) VALUES (?, ?)",
+                    (row["date"], now_ms),
+                )
+                sleep_rows.append(row)
+                counts["sleep_sessions"] += 1
+
         vitals_rows = payload.get("vitals_points") or []
         if vitals_rows:
             sql = _build_upsert_sql("vitals_points", VITALS_COLS, ["metric", "ts_ms"])
@@ -695,20 +716,22 @@ def upsert_batch(con: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, 
         for date in {row["date"] for row in sleep_rows}.intersection(payload.get("refresh_watch_sleep_days") or ()):
             summary = con.execute(
                 """SELECT sum(CASE WHEN session_type = 'night' THEN total_sleep_min END),
-                          sum(CASE WHEN session_type = 'night' THEN deep_min END),
-                          sum(CASE WHEN session_type = 'night' THEN light_min END),
-                          sum(CASE WHEN session_type = 'night' THEN rem_min END),
-                          sum(CASE WHEN session_type = 'night' THEN awake_min END),
+                          sum(CASE WHEN has_stage_totals THEN deep_min END),
+                          sum(CASE WHEN has_stage_totals THEN light_min END),
+                          sum(CASE WHEN has_stage_totals THEN rem_min END),
+                          sum(CASE WHEN has_stage_totals THEN awake_min END),
                           sum(CASE WHEN session_type = 'nap' THEN nap_min END)
-                   FROM sleep_sessions AS s
-                   WHERE s.date = ? AND (s.session_type <> 'night' OR NOT EXISTS (
+                   FROM (SELECT *, session_type = 'night' AND NOT (
+                       stages_json IS '[]' AND watch_summary_json IS :legacy_timing
+                   ) AS has_stage_totals FROM sleep_sessions) AS s
+                   WHERE s.date = :day AND (s.session_type <> 'night' OR NOT EXISTS (
                        SELECT 1 FROM sleep_sessions AS covering
                        WHERE covering.date IN (s.date, date(s.date, '+1 day'))
                          AND covering.session_type = 'night'
                          AND covering.start_ms <= s.start_ms AND covering.end_ms >= s.end_ms
                          AND covering.total_sleep_min > s.total_sleep_min
                    ))""",
-                (date,),
+                {"day": date, "legacy_timing": LEGACY_SLEEP_TIMING},
             ).fetchone()
             con.execute(
                 """UPDATE daily_summary SET sleep_total_min = coalesce(?, sleep_total_min), sleep_deep_min = coalesce(?, sleep_deep_min), sleep_light_min = coalesce(?, sleep_light_min),

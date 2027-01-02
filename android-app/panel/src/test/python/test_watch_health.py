@@ -801,6 +801,35 @@ class WatchHealthImportTest(unittest.TestCase):
             ).fetchone()
             self.assertEqual((self.sleep_end, 60.0, 60.0, 85.0), tuple(row))
 
+    def test_legacy_sleep_state_fills_missing_times_without_stages_or_duplicate_nights(self):
+        key = "1" * 64
+        base = {"source": "watch_independent_v1", "captured_at_ms": self.captured, "watch_checkpoint_key": key}
+        interval = {"start_ms": self.sleep_light, "end_ms": self.sleep_end}
+        payload = json.dumps(dict(
+            base, legacy_sleep_windows=[interval, interval],
+            watch_history_checks={"legacy_sleep_state": self.captured},
+        ))
+        import_watch_health(self.database, payload)
+        import_watch_health(self.database, payload)
+        with closing(open_health_db(self.database, readonly=True)) as con:
+            self.assertEqual(
+                [(self.sleep_light, self.sleep_end, 60.0, "[]")],
+                [tuple(r) for r in con.execute("SELECT start_ms, end_ms, total_sleep_min, stages_json FROM sleep_sessions")],
+            )
+            self.assertEqual((60.0, None), tuple(con.execute(
+                "SELECT sleep_total_min, sleep_light_min FROM daily_summary"
+            ).fetchone()))
+        state = json.loads(watch_health_sync_state(self.database, key, self.captured))
+        self.assertEqual(self.captured, state["checks"]["legacy_sleep_state"])
+        import_watch_health(self.database, json.dumps(dict(base, true_sleep_nights=[{
+            **interval, "sleep_score": 85, "stages": [{**interval, "stage": "rem"}],
+        }])))
+        import_watch_health(self.database, payload)
+        with closing(open_health_db(self.database, readonly=True)) as con:
+            self.assertEqual([(60.0, 85.0)], [tuple(r) for r in con.execute(
+                "SELECT rem_min, sleep_score FROM sleep_sessions"
+            )])
+
     def test_workout_heart_cache_requires_complete_saved_samples_for_the_current_device(self):
         key = "1" * 64
         start, end = self.day_0505, self.day_0505 + 120_000

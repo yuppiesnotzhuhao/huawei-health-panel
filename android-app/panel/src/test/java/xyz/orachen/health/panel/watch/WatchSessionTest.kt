@@ -121,6 +121,21 @@ class WatchSessionTest {
     }
 
     @Test
+    fun reconnectReadsLegacySleepStateViaTheAdvertisedFileService() {
+        for (via2c in listOf(false, true)) {
+            val run = runSession(MemoryIdentity(phoneId, savedBinding), createBinding = false, pullFitness = true) {
+                it.serveReconnect(savedBinding, includeFitness = true, legacySleepVia2c = via2c)
+            }
+            val data = requireNotNull(run.fitness)
+            assertTrue(data.trueSleepNights.isEmpty())
+            assertEquals(3_600_000L, data.legacySleepWindows.single().let { it.endMs - it.startMs })
+            assertTrue(WatchHealthStream.LEGACY_SLEEP in data.historyCheckpoints)
+            assertTrue(WatchHealthStream.TRUE_SLEEP !in data.historyCheckpoints)
+            assertEquals(1, data.ecgRecords.size)
+        }
+    }
+
+    @Test
     fun negotiatesNotificationChannelAndDeliversPostAndDeletion() {
         val identity = MemoryIdentity(phoneId, savedBinding)
         val queue = WatchNotificationBridge { size -> ByteArray(size) { 0x5a } }
@@ -375,11 +390,12 @@ class WatchSessionTest {
             sleepAction: WatchSleepEvent? = null,
             sleepEncrypted: Boolean = false,
             notificationCommandTable: Boolean = true,
+            legacySleepVia2c: Boolean? = null,
         ) {
             negotiate()
             reconnectHandshake(savedBinding)
-            inspectSession()
-            if (includeFitness) serveFitness()
+            inspectSession(dictionarySleep = legacySleepVia2c == null)
+            if (includeFitness) serveFitness(legacySleepVia2c)
             if (includeNotifications) serveNotifications(notificationCommandTable)
             if (includeWifi) serveWifi()
             if (sleepAction != null) {
@@ -586,7 +602,7 @@ class WatchSessionTest {
             )
         }
 
-        private fun inspectSession() {
+        private fun inspectSession(dictionarySleep: Boolean = true) {
             val capabilityRequest = decryptRequest(expect(1, 0x37), expectedCounter = 1)
             assertTrue(capabilityRequest.has(1))
             val capabilityBits = ByteArray(32).also {
@@ -594,6 +610,7 @@ class WatchSessionTest {
                     it[index / 8] =
                         (it[index / 8].toInt() or (1 shl (index % 8))).toByte()
                 }
+                if (dictionarySleep) it[143 / 8] = (it[143 / 8].toInt() or (1 shl (143 % 8))).toByte()
             }
             rawReply(
                 1,
@@ -626,7 +643,7 @@ class WatchSessionTest {
             )
         }
 
-        private fun serveFitness() {
+        private fun serveFitness(legacySleepVia2c: Boolean? = null) {
             val deviceQuery = decryptRequest(expect(1, 3), expectedCounter = 4)
             assertEquals(0x35, WatchFields.parse(deviceQuery.requireBytes(0x81)).unsigned(3, -1))
             rawReply(1, 3, encryptedReply(WatchFields().put(0x81, WatchFields().number(2, 1).number(4, 1).encode())))
@@ -813,36 +830,75 @@ class WatchSessionTest {
                 encryptedReply(WatchFields().integer(127, 100000)),
             )
 
-            serveFile("sequence_data", 0x16, trueSleepFile(), firstCounter = 26)
+            var counterShift = 0
+            if (legacySleepVia2c == null) {
+                serveFile("sequence_data", 0x16, trueSleepFile(), firstCounter = 26)
+            } else {
+                assertTrue(decryptRequest(expect(1, 0x31), expectedCounter = 26).has(2))
+                rawReply(1, 0x31, encryptedReply(WatchFields().number(2, if (legacySleepVia2c) 2 else 0)))
+                val end = (System.currentTimeMillis() / 1_000 - 600).toInt()
+                val state = ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .putInt(end - 3_600).putInt(end).putLong(0).array()
+                if (legacySleepVia2c) {
+                    serveFile("sleep_state.bin", 0x0e, state, firstCounter = 27)
+                    counterShift = 1
+                } else {
+                    serveLegacySleepState(state, firstCounter = 27)
+                    counterShift = 2
+                }
+            }
             serveEmptyFile(
                 "sequence_data",
                 0x16,
                 WatchRriHrvParser.DICTIONARY_CLASS,
-                firstCounter = 30,
+                firstCounter = 30 + counterShift,
             )
-            serveDictionary(firstCounter = 31)
+            serveDictionary(firstCounter = 31 + counterShift)
             val ecgStart = (System.currentTimeMillis() / 1000L - 3600L).toInt()
             serveFile(
                 "ecg_analysis_data.bin",
                 WatchEcgFileParser.FILE_TYPE,
                 ecgFile(ecgStart),
-                firstCounter = 49,
+                firstCounter = 49 + counterShift,
                 maxBlock = 65_535,
             )
-            val range = decryptRequest(expect(7, 0x1f), expectedCounter = 53)
+            val range = decryptRequest(expect(7, 0x1f), expectedCounter = 53 + counterShift)
             assertTrue(range.intValue(2, 0) < range.intValue(3, 0))
             rawReply(7, 0x1f, encryptedReply(WatchFields().number(1, 0)))
             // The watch advertises both paths, but the interval service returned zero pages.
-            val ping = serveDictionaryPing(54)
+            val ping = serveDictionaryPing(54 + counterShift)
             for (page in 0..1) {
-                val request = decryptRequest(expect(0x34, 1), expectedCounter = 55 + page * 2)
+                val request = decryptRequest(expect(0x34, 1), expectedCounter = 55 + page * 2 + counterShift)
                 assertEquals(ping.unsigned(2, 0) + 1 + page, request.unsigned(2, 0))
                 assertEquals(300002, WatchDictionaryParser.replyDictionary(request.requireBytes(7)))
                 val reply = dictionaryDataReply(700 + page, WatchDictionaryMetric.RINGS, 17.0, page == 0)
                 rawReply(0x34, 1, encryptedReply(reply))
-                val ack = decryptRequest(expect(0x34, 1), expectedCounter = 56 + page * 2)
+                val ack = decryptRequest(expect(0x34, 1), expectedCounter = 56 + page * 2 + counterShift)
                 assertEquals(700 + page, ack.unsigned(2, 0))
             }
+        }
+
+        private fun serveLegacySleepState(state: ByteArray, firstCounter: Int) {
+            val list = decryptRequest(expect(0x0a, 1), expectedCounter = firstCounter)
+            assertEquals(1, list.unsigned(2, -1))
+            val period = WatchFields.parse(list.requireBytes(0x83))
+            assertTrue(period.intValue(4, 0) < period.intValue(5, 0))
+            val name = "sleep_state.bin".toByteArray()
+            rawReply(0x0a, 1, encryptedReply(WatchFields().put(1, "sleep_data.bin;sleep_state.bin".toByteArray())))
+            val params = decryptRequest(expect(0x0a, 2), expectedCounter = firstCounter + 1)
+            assertEquals(1, params.unsigned(6, -1))
+            rawReply(0x0a, 2, encryptedReply(WatchFields().number(4, 64)))
+            val info = decryptRequest(expect(0x0a, 3), expectedCounter = firstCounter + 2)
+            assertArrayEquals(name, info.requireBytes(1))
+            rawReply(0x0a, 3, encryptedReply(WatchFields().integer(2, state.size)))
+            val block = decryptRequest(expect(0x0a, 4), expectedCounter = firstCounter + 3)
+            assertArrayEquals(name, block.requireBytes(1))
+            assertEquals(state.size, block.intValue(3, -1))
+            rawReply(0x0a, 4, encryptedReply(WatchFields().integer(127, 100000)))
+            rawReply(0x0a, 5, encryptedRawReply(byteArrayOf(0) + state.copyOfRange(0, 7)))
+            rawReply(0x0a, 5, encryptedRawReply(byteArrayOf(1) + state.copyOfRange(7, state.size)))
+            val complete = decryptRequest(expect(0x0a, 6), expectedCounter = firstCounter + 4)
+            assertEquals(1, complete.unsigned(6, -1))
         }
 
         private fun serveWifi() {

@@ -131,6 +131,8 @@ internal class WatchSession(
     private var dictionarySequence = (requestId % 32_000L).toInt()
     private var inspectedHealthCapabilities: WatchHealthCapabilities.Report? = null
     private var extendedCapabilities: WatchCapabilities? = null
+    private var sleepSettingsQueried = false
+    private var sleepStateVia2c: Boolean? = null
     private val serviceSupportCache = HashMap<Int, WatchWifiSupport>()
     private var healthBoundary: (() -> Unit)? = null
     private var fileExchangeDepth = 0
@@ -357,11 +359,13 @@ internal class WatchSession(
                 }
             }
             runCatching {
-                request(
+                val settings = request(
                     0x31,
                     WatchFields().put(1).put(2).put(3).put(4).put(5).put(6),
                     "查询设备设置能力",
                 )
+                sleepStateVia2c = WatchLegacySleep.stateVia2c(settings)
+                sleepSettingsQueried = true
             }
             runCatching {
                 write(1, 0x35, WatchFields().number(1, 1))
@@ -411,6 +415,7 @@ internal class WatchSession(
         pulseOnly: Boolean = false,
         manualRefresh: Boolean = false,
         history: WatchHealthHistory = WatchHealthHistory(System.currentTimeMillis()),
+        fileSync: WatchHealthFileSync = WatchHealthFileSync(history.nowMs, manualRefresh),
     ): WatchFitnessData {
         if (!authenticated) throw WatchProtocolException("会话尚未认证")
         if (pulseOnly && pulseArrhythmiaHint != null) {
@@ -524,6 +529,7 @@ internal class WatchSession(
                 "读取基础睡眠页数",
             )
             val pageIndexes = WatchFitnessProtocol.latestPageIndexes(window.count, 28)
+            report("basic_sleep", if (window.count == 0) "no_pages" else "page_count", window.count)
             for ((offset, page) in pageIndexes.withIndex()) {
                 progress("同步基础睡眠 ${offset + 1}/${pageIndexes.size}")
                 sleep += traced("basic_sleep", WatchSyncStage.PAGE_DATA) {
@@ -540,7 +546,9 @@ internal class WatchSession(
                 WatchHealthStream.BASIC_SLEEP, window.end, window.count > 28,
                 sleep.minOfOrNull { it.startMs },
             )
+            if (window.count > 0) report("basic_sleep", if (sleep.isEmpty()) "no_records" else "parsed", 0)
         } else {
+            report("basic_sleep", "unsupported", 0)
             progress("设备未声明基础睡眠分页命令，已跳过")
         }
 
@@ -562,14 +570,7 @@ internal class WatchSession(
             }
         }
         val stress = if (capabilities?.supports(0x20, 0x09) == true) {
-            try {
-                traced("stress", WatchSyncStage.SYNC) {
-                    pullStressFile(history).also { history.confirm(WatchHealthStream.STRESS) }
-                }
-            } catch (error: WatchProtocolException) {
-                progress("自动压力文件未完成：${error.message ?: "格式无法识别"}")
-                emptyList()
-            }
+            readHealthFile(WatchHealthFile.STRESS, history, fileSync) { pullStressFile(history) }.orEmpty()
         } else {
             progress("设备未声明自动压力文件命令，已跳过")
             emptyList()
@@ -585,34 +586,40 @@ internal class WatchSession(
             progress("设备未声明运动记录命令，已跳过")
             emptyList()
         }
-        val trueSleep = if (
-            capabilities?.supports(WatchFitnessProtocol.SERVICE, 0x16) == true
-        ) {
-            try {
-                traced("true_sleep", WatchSyncStage.SYNC) {
-                    pullTrueSleepFile(history).also { history.confirm(WatchHealthStream.TRUE_SLEEP) }
-                }
-            } catch (error: WatchProtocolException) {
-                progress("真睡眠文件未完成：${error.message ?: "格式无法识别"}")
-                emptyList()
+        var trueSleep = emptyList<WatchTrueSleepNight>()
+        var legacySleep = emptyList<WatchSleepWindow>()
+        if (capabilities?.supports(WatchFitnessProtocol.SERVICE, 0x16) == true) {
+            val dictionary = extendedCapabilities?.supports(WatchLegacySleep.DICTIONARY_BIT) == true
+            if (dictionary) {
+                report("sleep_file_route", WatchLegacySleep.Route.DICTIONARY.code, 0)
+                trueSleep = readHealthFile(WatchHealthFile.TRUE_SLEEP, history, fileSync) {
+                    pullTrueSleepFile(history).also { history.confirm(WatchHealthStream.TRUE_SLEEP_DETAILS) }
+                }.orEmpty()
+            } else {
+                legacySleep = fileSync.read(
+                    WatchHealthFile.TRUE_SLEEP, history,
+                    onFailure = { progress("睡眠起止时间未同步，稍后重试") },
+                    cursor = WatchHealthStream.LEGACY_SLEEP,
+                ) {
+                    traced(WatchHealthStream.LEGACY_SLEEP.key, WatchSyncStage.SYNC) {
+                        // A legacy file timeout is a retryable sleep failure, not a reason
+                        // to discard the rest of this session's health data.
+                        try {
+                            pullLegacySleepState(history)
+                        } catch (error: SocketTimeoutException) {
+                            throw WatchProtocolException("读取旧睡眠文件超时", error)
+                        }
+                    }
+                }.orEmpty()
             }
         } else {
-            progress("设备未声明真睡眠文件命令，已保留基础睡眠")
-            emptyList()
+            report("sleep_file_route", "unsupported", 0)
+            progress("设备未声明真睡眠能力，已保留基础睡眠")
         }
         val rawDaytimeHrv = if (
             extendedCapabilities?.supports(WatchDictionaryMetric.HRV.capabilityBit) == true
         ) {
-            try {
-                traced("rri", WatchSyncStage.SYNC) {
-                    pullRawDaytimeHrv(history).also { history.confirm(WatchHealthStream.RRI) }
-                }
-            } catch (error: WatchProtocolException) {
-                progress(
-                    "日间 HRV 原始心搏间期未完成：${error.message ?: "格式无法识别"}",
-                )
-                emptyList()
-            }
+            readHealthFile(WatchHealthFile.RRI, history, fileSync) { pullRawDaytimeHrv(history) }.orEmpty()
         } else {
             progress("设备未声明原始日间 HRV 文件命令，已跳过")
             emptyList()
@@ -759,6 +766,7 @@ internal class WatchSession(
                     "sequence_data", FILE_SEQUENCE_DATA, history.startSeconds(WatchHealthStream.GLANCE),
                     history.endSeconds, WatchGlanceProtocol.DICTIONARY, "微体检报告",
                     MAX_HEALTH_FILE_BYTES, completeEmpty = false, allowEmptyResultCodes = EMPTY_PULSE_RESULTS,
+                    allow144001WithFileFields = true,
                     beforeComplete = { parsed = WatchGlanceProtocol.parse(it, history.nowMs) },
                 ) }
                 if (file != null) history.confirm(WatchHealthStream.GLANCE)
@@ -953,6 +961,7 @@ internal class WatchSession(
             pulseArrhythmiaProgress = pulseArrhythmia.progress,
             historyCheckpoints = history.checkpoints(),
             workoutBacklog = history.workoutUpdates(),
+            legacySleepWindows = legacySleep,
         )
     }
 
@@ -971,6 +980,7 @@ internal class WatchSession(
                     maxBytes = MAX_HEALTH_FILE_BYTES,
                     completeEmpty = false,
                     allowEmptyResultCodes = EMPTY_PULSE_RESULTS,
+                    allow144001WithEmptySize = true,
                 )
                 report(feature, if (file == null) "no_file" else "bytes", file?.size ?: 0)
             } catch (_: WatchProtocolException) {
@@ -2170,6 +2180,19 @@ internal class WatchSession(
         return incoming
     }
 
+    private fun <T> readHealthFile(
+        file: WatchHealthFile,
+        history: WatchHealthHistory,
+        sync: WatchHealthFileSync,
+        fetch: () -> T,
+    ): T? = sync.read(
+        file,
+        history,
+        onFailure = { progress("${file.label}未同步，稍后重试") },
+    ) {
+        traced(file.stream.key, WatchSyncStage.SYNC, work = fetch)
+    }
+
     private fun pullStressFile(history: WatchHealthHistory): List<WatchStressSample> {
         val file = downloadHealthFile(
             name = "rrisqi_data.bin",
@@ -2184,6 +2207,108 @@ internal class WatchSession(
         }.also {
             progress("自动压力文件解析完成：${it.size} 条")
         }
+    }
+
+    private fun pullLegacySleepState(history: WatchHealthHistory): List<WatchSleepWindow> {
+        if (!sleepSettingsQueried) {
+            sleepSettingsQueried = true
+            sleepStateVia2c = try {
+                traced(stage = WatchSyncStage.CAPABILITIES) {
+                    val fields = WatchFields().put(1).put(2).put(3).put(4).put(5).put(6)
+                    WatchLegacySleep.stateVia2c(requestService(
+                        1, 0x31, fields, "查询睡眠文件传输能力", firstByteTimeoutMs = 1_500,
+                    ))
+                }
+            } catch (_: SocketTimeoutException) {
+                null
+            } catch (_: WatchProtocolException) {
+                null
+            }
+        }
+        if (sleepStateVia2c == null) report("sleep_file_route", "file_service_unconfirmed", 0)
+        val route = WatchLegacySleep.route(dictionary = false, stateVia2c = sleepStateVia2c)
+        report("sleep_file_route", route.code, 0)
+        // Sleep can start before the cursor and become visible only after waking.
+        val start = minOf(history.startSeconds(WatchHealthStream.LEGACY_SLEEP), (history.endSeconds - 86_400).coerceAtLeast(1))
+        val end = history.endSeconds
+        var windows = emptyList<WatchSleepWindow>()
+        if (route == WatchLegacySleep.Route.STATE_2C) {
+            downloadHealthFileWindow(
+                name = WatchLegacySleep.STATE_NAME, fileType = WatchLegacySleep.STATE_TYPE,
+                startSeconds = start, endSeconds = end, dictionaryClass = 0, label = "睡眠起止",
+                maxBytes = WatchLegacySleep.MAX_FILE_BYTES, completeEmpty = true,
+                allowEmptyResultCodes = setOf(144001), allow144001WithEmptySize = true,
+                beforeComplete = { windows = WatchLegacySleep.parseState(it, start, end) },
+                ioTimeoutMs = LEGACY_SLEEP_IO_TIMEOUT_MS,
+            )
+        } else {
+            windows = downloadLegacySleepState(start, end)
+        }
+        report("legacy_sleep_state", if (windows.isEmpty()) "no_records" else "parsed", 0)
+        return windows
+    }
+
+    private fun downloadLegacySleepState(start: Int, end: Int): List<WatchSleepWindow> = runFileExchange {
+        val service = WatchLegacySleep.SERVICE
+        val name = WatchLegacySleep.STATE_NAME.toByteArray(Charsets.UTF_8)
+        fun requestLegacy(command: Int, fields: WatchFields, label: String) =
+            requestService(service, command, fields, label, firstByteTimeoutMs = LEGACY_SLEEP_IO_TIMEOUT_MS)
+        val init = requestLegacy(FILE_INIT, WatchLegacySleep.listFilesRequest(start, end), "读取旧睡眠文件清单")
+        val code = init.resultCode().takeIf { init.has(127) }
+        if (code == 144001 && init.bytesOrEmpty(1).isEmpty()) {
+            diagnostics?.fileEmpty(code)
+            return emptyList()
+        }
+        if (code != null && code != 100000) {
+            traced(stage = WatchSyncStage.FILE_INIT) { throw WatchFileInitRejected(code) }
+        }
+        val names = traced(stage = WatchSyncStage.FILE_INIT, phase = WatchSyncPhase.DECODE) {
+            WatchLegacySleep.fileNames(init)
+        }
+        if (names.isEmpty()) {
+            diagnostics?.fileEmpty(code)
+            return emptyList()
+        }
+        if (WatchLegacySleep.STATE_NAME !in names) {
+            fileFailure(WatchSyncStage.FILE_INIT, "设备未提供睡眠起止文件", WatchSyncPhase.DECODE)
+        }
+        val parameters = requestLegacy(WatchLegacySleep.PARAMETERS, WatchFields().number(6, 1), "查询旧睡眠传输参数")
+        val maxBlock = traced(stage = WatchSyncStage.FILE_INFO, phase = WatchSyncPhase.DECODE) {
+            parameters.unsigned(4, -1)
+        }
+        if ((parameters.has(127) && parameters.resultCode() != 100000) || maxBlock <= 0) {
+            fileFailure(WatchSyncStage.FILE_INFO, "旧睡眠传输参数无效")
+        }
+        val info = requestLegacy(FILE_INFO, WatchFields().put(1, name), "查询旧睡眠文件信息")
+        val size = info.intValue(2, -1)
+        if ((info.has(127) && info.resultCode() != 100000) || size !in 0..WatchLegacySleep.MAX_FILE_BYTES) {
+            fileFailure(WatchSyncStage.FILE_INFO, "旧睡眠文件信息无效")
+        }
+        val file = ByteArray(size)
+        var offset = 0
+        while (offset < size) {
+            val count = minOf(maxBlock, size - offset)
+            val blockEnd = offset + count
+            writePacket(service, FILE_BLOCK, encrypted(WatchFields().put(1, name).integer(2, offset).integer(3, count)))
+            var sequence = 0
+            while (offset < blockEnd) {
+                val payload = receiveResponseBytes(service, FILE_BLOCK_RESPONSE, LEGACY_SLEEP_IO_TIMEOUT_MS)
+                offset = traced(stage = WatchSyncStage.FILE_BLOCK, phase = WatchSyncPhase.DECODE) {
+                    val raw = if (payload.size >= 3 && payload[0].toInt() == 124 &&
+                        payload[1].toInt() == 1 && payload[2].toInt() == 1
+                    ) clearBytes(WatchFields.parse(payload)) else payload
+                    WatchLegacySleep.appendChunk(raw, file, offset, blockEnd, sequence)
+                }
+                sequence++
+            }
+        }
+        // The old service sends completion without waiting for a completion response.
+        val windows = traced(stage = WatchSyncStage.FILE_BLOCK, phase = WatchSyncPhase.PARSE) {
+            WatchLegacySleep.parseState(file, start, end)
+        }
+        writePacket(service, FILE_COMPLETE, encrypted(WatchFields().number(6, 1)))
+        if (size == 0) diagnostics?.fileEmpty()
+        windows
     }
 
     private fun pullTrueSleepFile(history: WatchHealthHistory): List<WatchTrueSleepNight> {
@@ -2202,7 +2327,6 @@ internal class WatchSession(
                 supportsBedTime = extendedCapabilities?.supports(199) == true,
             )
         }.also {
-            history.confirm(WatchHealthStream.TRUE_SLEEP_DETAILS)
             progress("真睡眠解析完成：${it.size} 晚")
         }
     }
@@ -2234,7 +2358,8 @@ internal class WatchSession(
             label = "自动心电图",
             maxBytes = WatchEcgFileParser.MAX_FILE_BYTES,
             completeEmpty = true,
-            allowEmptyResultCodes = setOf(144001, 207),
+            allowEmptyResultCodes = WatchFileInitResult.EMPTY_CODES,
+            allow144001WithFileFields = true,
             beforeComplete = { bytes ->
                 parsed = WatchEcgFileParser.parse(bytes)
             },
@@ -2698,6 +2823,7 @@ internal class WatchSession(
             label = label,
             maxBytes = MAX_HEALTH_FILE_BYTES,
             completeEmpty = false,
+            healthFile = true,
         )
     }
 
@@ -2725,7 +2851,11 @@ internal class WatchSession(
         maxBytes: Int,
         completeEmpty: Boolean,
         allowEmptyResultCodes: Set<Int> = emptySet(),
+        allow144001WithFileFields: Boolean = false,
+        healthFile: Boolean = false,
+        allow144001WithEmptySize: Boolean = false,
         beforeComplete: ((ByteArray) -> Unit)? = null,
+        ioTimeoutMs: Int = 0,
     ): ByteArray? = runFileExchange {
         val initRequest = WatchFields()
             .put(1, name.toByteArray(Charsets.UTF_8))
@@ -2738,14 +2868,21 @@ internal class WatchSession(
             FILE_INIT,
             initRequest,
             "初始化${label}文件",
+            firstByteTimeoutMs = ioTimeoutMs,
         )
-        if (initial.has(127) && initial.resultCode() != 100000) {
-            val resultCode = initial.resultCode()
-            if (resultCode in allowEmptyResultCodes) {
+        val deviceCode = initial.resultCode().takeIf { initial.has(127) }
+        when (WatchFileInitResult.classify(
+            initial, allowEmptyResultCodes, allow144001WithFileFields, healthFile, allow144001WithEmptySize,
+        )) {
+            WatchFileInitResult.ACCEPTED -> Unit
+            WatchFileInitResult.EMPTY -> {
+                if (healthFile) diagnostics?.noDownloadableFile() else diagnostics?.fileEmpty(deviceCode)
                 progress("设备暂无可下载的${label}文件")
                 return null
             }
-            fileFailure(WatchSyncStage.FILE_INIT, "${label}文件初始化未确认（设备返回码 $resultCode）")
+            WatchFileInitResult.REJECTED -> traced(stage = WatchSyncStage.FILE_INIT) {
+                throw WatchFileInitRejected(initial.resultCode())
+            }
         }
         val returnedName = String(initial.requireBytes(1), Charsets.UTF_8)
         if (returnedName != name || initial.unsigned(2, -1) != fileType) {
@@ -2765,15 +2902,18 @@ internal class WatchSession(
                         .put(1, byteArrayOf(fileId.toByte()))
                         .number(2, 1),
                     "确认空的${label}文件",
+                    firstByteTimeoutMs = ioTimeoutMs,
                 )
                 if (complete.has(127) && complete.resultCode() != 100000) {
                     fileFailure(WatchSyncStage.FILE_COMPLETE, "${label}空文件完成确认失败")
                 }
             }
             progress("设备暂无可下载的${label}文件")
+            if (healthFile) diagnostics?.noDownloadableFile() else diagnostics?.fileEmpty(deviceCode)
             return null
         }
-        progress("${label}文件大小：$fileSize 字节")
+        if (healthFile) diagnostics?.fileOffered()
+        progress(if (healthFile || name == WatchLegacySleep.STATE_NAME) "读取${label}文件" else "${label}文件大小：$fileSize 字节")
 
         val info = requestService(
             FILE_SERVICE,
@@ -2785,6 +2925,7 @@ internal class WatchSession(
                 .put(4)
                 .put(5),
             "读取${label}文件参数",
+            firstByteTimeoutMs = ioTimeoutMs,
         )
         if (info.has(127) && info.resultCode() != 100000) {
             fileFailure(WatchSyncStage.FILE_INFO, "${label}文件参数未确认")
@@ -2820,7 +2961,7 @@ internal class WatchSession(
                 // One block request can produce several BLOCK_RESPONSE packets. Keep reading
                 // that response stream until the requested range is complete before asking
                 // for the next range; requesting early leaves stale fragments in the stream.
-                val payload = receiveResponseBytes(FILE_SERVICE, FILE_BLOCK_RESPONSE)
+                val payload = receiveResponseBytes(FILE_SERVICE, FILE_BLOCK_RESPONSE, ioTimeoutMs)
                 val block = traced(stage = WatchSyncStage.FILE_BLOCK, phase = WatchSyncPhase.DECODE) {
                     decodeFileBlock(payload)
                 }
@@ -2850,6 +2991,7 @@ internal class WatchSession(
                             .put(1, byteArrayOf(fileId.toByte()))
                             .number(2, 2),
                         "拒绝无法校验的${label}文件",
+                        firstByteTimeoutMs = ioTimeoutMs,
                     )
                 }
                 throw error
@@ -2862,6 +3004,7 @@ internal class WatchSession(
                 .put(1, byteArrayOf(fileId.toByte()))
                 .number(2, 1),
             "确认${label}文件下载完成",
+            firstByteTimeoutMs = ioTimeoutMs,
         )
         if (complete.has(127) && complete.resultCode() != 100000) {
             fileFailure(WatchSyncStage.FILE_COMPLETE, "${label}文件完成确认失败")
@@ -3042,6 +3185,17 @@ internal class WatchSession(
             val replyService = reply[0].toInt() and 0xff
             val replyCommand = reply[1].toInt() and 0xff
             val payload = reply.copyOfRange(2, reply.size)
+            if (service == WatchLegacySleep.SERVICE && command == FILE_BLOCK_RESPONSE &&
+                replyService == service && replyCommand == FILE_BLOCK
+            ) {
+                val ack = traced(stage = WatchSyncStage.FILE_BLOCK, phase = WatchSyncPhase.DECODE) {
+                    clear(WatchFields.parse(payload))
+                }
+                if (ack.has(127) && ack.resultCode() != 100000) {
+                    fileFailure(WatchSyncStage.FILE_BLOCK, "设备拒绝旧睡眠分片请求")
+                }
+                return@repeat
+            }
             if (authenticated && service != WatchDictionaryWire.SERVICE &&
                 replyService == WatchDictionaryWire.SERVICE && replyCommand == WatchDictionaryWire.COMMAND
             ) {
@@ -3238,8 +3392,9 @@ internal class WatchSession(
     }
 
     private fun fileStage(service: Int, command: Int): WatchSyncStage? =
-        if (service != FILE_SERVICE) null else when (command) {
+        if (service != FILE_SERVICE && service != WatchLegacySleep.SERVICE) null else when (command) {
             FILE_INIT -> WatchSyncStage.FILE_INIT
+            WatchLegacySleep.PARAMETERS -> if (service == WatchLegacySleep.SERVICE) WatchSyncStage.FILE_INFO else null
             FILE_INFO -> WatchSyncStage.FILE_INFO
             FILE_BLOCK, FILE_BLOCK_RESPONSE -> WatchSyncStage.FILE_BLOCK
             FILE_COMPLETE -> WatchSyncStage.FILE_COMPLETE
@@ -3248,6 +3403,7 @@ internal class WatchSession(
 
     companion object {
         private const val FILE_SERVICE = 0x2c
+        private const val LEGACY_SLEEP_IO_TIMEOUT_MS = 3_500
         private const val FILE_INIT = 0x01
         private const val FILE_INFO = 0x03
         private const val FILE_BLOCK = 0x04

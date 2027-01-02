@@ -10,6 +10,7 @@ internal enum class WatchHealthStream(val key: String, val initialDays: Int, val
     BASIC_SLEEP("basic_sleep", 30, 1),
     TRUE_SLEEP("true_sleep", 30, 1),
     TRUE_SLEEP_DETAILS("true_sleep_details_v2", 30, 1),
+    LEGACY_SLEEP("legacy_sleep_state", 30, 1),
     STRESS("stress", 7, 0),
     RRI("rri", 1, 0),
     ECG("ecg", 30, 0),

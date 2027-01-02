@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import re
 
-from db import open_health_db, upsert_batch
+from db import LEGACY_SLEEP_TIMING, open_health_db, upsert_batch
 from ecg import decode_waveform
 from watch_pulse_arrhythmia import store_watch_pulse_arrhythmia
 
@@ -35,7 +35,7 @@ MAX_PAYLOAD_BYTES = 8_000_000
 ACTIVITY_METRICS = {"light", "deep", "rem", "awake", "nap"}
 CHECKPOINT_STREAMS = {
     "activity", "activity_backfill", "activity_backfill_oldest_v2",
-    "basic_sleep", "true_sleep", "stress", "rri", "ecg", "hrv",
+    "basic_sleep", "true_sleep", "legacy_sleep_state", "stress", "rri", "ecg", "hrv",
     "skin_temperature", "body_temperature", "altitude", "emotion_pages", "osa", "workout",
     "hrv_recheck", "skin_recheck", "body_recheck", "altitude_recheck", "osa_recheck",
     "glance_report", "glance_report_recheck", "emotion_config", "activity_rings",
@@ -430,6 +430,9 @@ def import_watch_health(database_path: str, payload_json: str) -> str:
     raw_samples = payload.get("activity_samples") or []
     raw_sleep = payload.get("sleep_segments") or []
     raw_true_sleep = payload.get("true_sleep_nights") or []
+    raw_legacy_sleep = payload.get("legacy_sleep_windows") or []
+    if not isinstance(raw_legacy_sleep, list) or len(raw_legacy_sleep) > MAX_TRUE_SLEEP_NIGHTS:
+        raise ValueError("旧睡眠起止记录超过单次导入上限")
     raw_stress = payload.get("stress_samples") or []
     raw_emotion = payload.get("emotion_samples") or []
     raw_dictionary = payload.get("dictionary_samples") or []
@@ -1272,6 +1275,23 @@ def import_watch_health(database_path: str, payload_json: str) -> str:
         if raw_true_sleep
         else _build_sleep_sessions(raw_sleep, now_ms, daily)
     )
+    legacy_sleep = []
+    for item in raw_legacy_sleep:
+        if not isinstance(item, dict):
+            continue
+        start = _valid_ms(item.get("start_ms"), now_ms)
+        end = _valid_ms(item.get("end_ms"), now_ms)
+        if start is None or end is None or not 0 < end - start <= 24 * 3600_000:
+            continue
+        legacy_sleep.append({
+            "start_ms": start, "end_ms": end, "date": _date(end),
+            "start_iso": _iso(start), "end_iso": _iso(end), "session_type": "night",
+            "total_sleep_min": round((end - start) / 60_000, 1),
+            # The session schema requires numeric stage columns; none are observed.
+            "deep_min": 0, "light_min": 0, "rem_min": 0, "awake_min": 0, "nap_min": 0,
+            "stages_json": "[]",
+            "watch_summary_json": LEGACY_SLEEP_TIMING,
+        })
 
     totals = payload.get("daily_totals")
     if isinstance(totals, dict):
@@ -1385,6 +1405,7 @@ def import_watch_health(database_path: str, payload_json: str) -> str:
     payload_to_upsert = {
         "daily_summary": daily_rows,
         "sleep_sessions": sleep_sessions,
+        "watch_legacy_sleep": legacy_sleep,
         "vitals_points": vital_rows,
         "glance_reports": glance_rows,
         "workouts": workout_rows,
@@ -1401,7 +1422,7 @@ def import_watch_health(database_path: str, payload_json: str) -> str:
         "watch_workout_backlog": workout_backlog,
         "watch_basic_sleep_only": bool(raw_sleep and not raw_true_sleep),
         "refresh_watch_vitals_days": {(row["date"], row["metric"]) for row in vitals.values()},
-        "refresh_watch_sleep_days": {row["date"] for row in sleep_sessions},
+        "refresh_watch_sleep_days": {row["date"] for row in sleep_sessions + legacy_sleep},
     }
     with closing(open_health_db(database_path)) as connection:
         counts = upsert_batch(connection, payload_to_upsert)

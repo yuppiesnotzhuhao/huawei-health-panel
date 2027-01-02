@@ -45,12 +45,14 @@ internal data class WatchFitnessData(
     val pulseArrhythmiaProgress: WatchPulseArrhythmiaProgress? = null,
     val historyCheckpoints: Map<WatchHealthStream, Long> = emptyMap(),
     val workoutBacklog: List<WatchWorkoutBacklog> = emptyList(),
+    val legacySleepWindows: List<WatchSleepWindow> = emptyList(),
 ) {
     val isEmpty: Boolean
         get() = samples.isEmpty() &&
             sleepSegments.isEmpty() &&
             dailyTotals == null &&
             trueSleepNights.isEmpty() &&
+            legacySleepWindows.isEmpty() &&
             stressSamples.isEmpty() &&
             emotionSamples.isEmpty() &&
             dictionarySamples.isEmpty() &&
@@ -69,6 +71,13 @@ internal data class WatchFitnessData(
         if (workoutBacklog.isNotEmpty()) {
             root.put("watch_workout_backlog", JSONArray().also { out ->
                 workoutBacklog.forEach { out.put(it.toJson()) }
+            })
+        }
+        if (legacySleepWindows.isNotEmpty()) {
+            root.put("legacy_sleep_windows", JSONArray().also { windows ->
+                legacySleepWindows.forEach {
+                    windows.put(JSONObject().put("start_ms", it.startMs).put("end_ms", it.endMs))
+                }
             })
         }
         root.put(

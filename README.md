@@ -157,6 +157,11 @@ cd android-app
 
 ## 更新日志
 
+### `v1.7.14`（`versionCode = 104`，Issue #15 测试构建）
+
+- 按设备声明选择睡眠文件通道，兼容旧设备的睡眠起止时间。
+- 区分无新增、单项失败和部分完成，补充不含测量值的诊断。
+
 ### `v1.7.8`（`versionCode = 98`）
 
 - 合入 [PR #11](https://github.com/CCCche/huawei-health-panel/pull/11)，体能训练页新增「导出 TCX 压缩包」入口，支持将全部已同步运动批量导出为标准 Garmin TCX 格式 ZIP。
